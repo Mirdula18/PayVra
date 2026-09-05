@@ -26,7 +26,7 @@ import logging
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import Integer, func, select
+from sqlalchemy import Integer, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.agent.metrics import SETTLE_ACTION_TYPE
@@ -60,23 +60,48 @@ class SyncResult:
         return self.applied_paise > 0
 
 
-def recorded_paise(db: Session, merchant_id: uuid.UUID, invoice_id: uuid.UUID) -> int:
-    """How much of this invoice's payment the audit log already accounts for.
+def recorded_paise(
+    db: Session, merchant_id: uuid.UUID, invoice_id: uuid.UUID, *, link_id: str | None = None
+) -> int:
+    """How much the audit log already accounts for, **against this link**.
 
     Read from the audit entries rather than from ``outstanding_paise`` for the same reason
     :mod:`app.agent.metrics` does: that column also moves for a write-off or a correction, and the
     delta calculation has to be able to say exactly what it counted.
+
+    **Scoped to one link, because Razorpay reports ``amount_paid`` per link.** Comparing a single
+    link's total against every settlement the invoice ever had is a mismatch of units, and it
+    fails in both directions: an invoice collected across two links under-counts the second one
+    (its payment looks already-recorded), and an invoice whose old link was replaced would never
+    register a payment on the new one at all. Every settlement records its link id as the
+    reference, so the scope is available.
+
+    ``link_id`` of ``None`` falls back to the whole invoice, for callers with no link in hand.
     """
+    scope = [
+        AuditLog.merchant_id == merchant_id,
+        AuditLog.action_type == SETTLE_ACTION_TYPE,
+        AuditLog.subject_id == invoice_id,
+    ]
+    if link_id is not None:
+        # This link's settlements, **plus any that name no link at all**. An unattributed
+        # settlement cannot be shown to belong to a different link, so counting it here is the
+        # conservative reading: it can only shrink the delta, never inflate it. Scoping strictly
+        # by reference would let such a row be applied a second time, which is the one outcome
+        # this function exists to prevent.
+        scope.append(
+            or_(
+                AuditLog.inputs["reference"].astext == link_id,
+                AuditLog.inputs["reference"].astext.is_(None),
+            )
+        )
+
     total = db.execute(
         select(
             func.coalesce(
                 func.sum(AuditLog.inputs["amount_paise"].astext.cast(Integer)), 0
             )
-        ).where(
-            AuditLog.merchant_id == merchant_id,
-            AuditLog.action_type == SETTLE_ACTION_TYPE,
-            AuditLog.subject_id == invoice_id,
-        )
+        ).where(*scope)
     ).scalar_one()
     return int(total or 0)
 
@@ -110,7 +135,7 @@ def sync_link(
         link.status = status
         db.flush()
 
-    already = recorded_paise(db, merchant_id, link.invoice_id)
+    already = recorded_paise(db, merchant_id, link.invoice_id, link_id=link.razorpay_link_id)
     delta = remote_paid - already
 
     if status not in PAID_STATES or delta <= 0:

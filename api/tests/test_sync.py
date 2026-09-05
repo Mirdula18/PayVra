@@ -116,6 +116,54 @@ def test_only_the_unrecorded_remainder_is_applied(
     assert int(gate_invoice.outstanding_paise) == 0
 
 
+def test_a_payment_on_a_replaced_link_is_not_treated_as_already_recorded(
+    db_session: Session, gate_merchant: Merchant, gate_invoice: Invoice, link: PaymentLink
+) -> None:
+    """**Settlement accounting is per link, because Razorpay reports amount_paid per link.**
+
+    An invoice whose old link was cancelled and replaced carries settlements naming the old one.
+    Comparing a new link's total against those would make its first payment look already
+    recorded, and the money would never register. That is the mirror of double-counting and just
+    as wrong.
+    """
+    owed = int(gate_invoice.outstanding_paise)
+    settle_invoice(
+        db_session,
+        gate_invoice.id,
+        owed // 2,
+        source=SettleSource.WEBHOOK,
+        reference="plink_an_older_link",
+    )
+    db_session.flush()
+
+    result = sync.sync_link(
+        db_session, link, merchant_id=gate_merchant.id, client=_Client("paid", owed // 2)
+    )
+
+    assert result.already_recorded_paise == 0, "the old link's money is not this link's"
+    assert result.applied_paise == owed // 2
+
+
+def test_a_settlement_naming_no_link_is_still_counted(
+    db_session: Session, gate_merchant: Merchant, gate_invoice: Invoice, link: PaymentLink
+) -> None:
+    """The conservative half of per-link scoping.
+
+    A settlement with no reference cannot be shown to belong to some other link, so it counts
+    against this one. Excluding it would let it be applied twice.
+    """
+    owed = int(gate_invoice.outstanding_paise)
+    settle_invoice(db_session, gate_invoice.id, owed, source=SettleSource.WEBHOOK)
+    db_session.flush()
+
+    result = sync.sync_link(
+        db_session, link, merchant_id=gate_merchant.id, client=_Client("paid", owed)
+    )
+
+    assert result.already_recorded_paise == owed
+    assert result.applied_paise == 0, "an unattributed settlement must not be re-applied"
+
+
 def test_an_unpaid_link_changes_nothing(
     db_session: Session, gate_merchant: Merchant, gate_invoice: Invoice, link: PaymentLink
 ) -> None:

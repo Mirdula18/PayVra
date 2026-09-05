@@ -646,7 +646,18 @@ def demo_state(
         )
     ).all()
     state.settlements = len(settle_rows)
-    state.recovered_paise = sum(int(r[0] or 0) for r in settle_rows)
+
+    # **What this account has actually recovered, from the invoice row -- not from the audit log.**
+    #
+    # metrics.py counts settlement *events* on purpose, because a run's recovery figure must be
+    # able to name the payments behind it. This board answers a different question: how much of
+    # this invoice is still owed right now. The invoice row is the authority on that, and the two
+    # can legitimately disagree -- a write-off, a correction, or an operator resetting an account
+    # moves the row without un-appending the log, which is append-only by design.
+    #
+    # Reading settlements here made the board insist an invoice was PART PAID while its own
+    # outstanding figure said nothing had been collected.
+    state.recovered_paise = max(0, int(invoice.amount_paise) - int(invoice.outstanding_paise))
     state.tone_tier = int(invoice.current_tone_tier)
     state.touch_count = int(invoice.touch_count)
     state.draft = preview(db, invoice.id, merchant_id)

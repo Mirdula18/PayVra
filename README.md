@@ -27,13 +27,18 @@ live Razorpay test API — not a passing test, not a module that exists.
 
 | # | Clause | Evidence |
 |---|---|---|
-| 1 | **Measured money recovered** | **₹3,18,154** across a 20-account batch (run `c8e62a04`), collected through real Razorpay Payment Links and reconciled by signed webhooks. Plus **₹6,00,000** on a single ₹14L invoice, collected in tranches |
+| 1 | **Measured money recovered** | **₹46,48,666** reconciled across **12 settlements**, every one against a real Razorpay Payment Link — some by signed webhook, some pulled back from Razorpay when a webhook was missed. Includes a ₹14L invoice collected in tranches past the ₹5L link ceiling |
 | 2 | **Compliant escalation** | Tone tiers 1 → 2 → 3 across attempts, with tier 3 refused by the gate pending human approval. The agent may soften on its own; it must ask permission to harden |
-| 3 | **Stopping rules** | **59 gate refusals** spanning five of the seven rule families — value threshold (43), contact hours (25), stopping rules (12), frequency cap, freshness — each persisted with the check that stopped it and shown beside the sends, not on a separate tab |
-| 4 | **Audit trail** | **390 hash-chained entries**, append-only at the database level, filterable to refusals. One real email delivery with the provider's message ID written back against the action |
+| 3 | **Stopping rules** | **118 gate refusals** spanning **all seven** rule families — value threshold (98), contact hours (30), stopping rules (13), content policy (3), freshness, frequency cap, consent — each persisted with the check that stopped it and shown beside the sends, not on a separate tab |
+| 4 | **Audit trail** | **523 hash-chained entries**, append-only at the database level, filterable to refusals. Real email deliveries with the provider's message ID written back against the action |
 
-Numbers are from the recorded demo database. `payvra-docs/requirements/track3-bar.md` maps each
-clause to the code that produces it.
+Figures are read from the demo database and move as the agent runs.
+`payvra-docs/requirements/track3-bar.md` maps each clause to the code that produces it.
+
+> **Per-run attribution rebuilds on the next batch.** Causal recovery is the join between a run and
+> the invoices it acted on, so clearing the run history resets those figures to zero while the
+> settlements themselves stay in the append-only log. Run a batch and take a payment, and the
+> per-batch numbers come back — that is the loop working, not evidence being lost.
 
 ### The number we lead with is the smaller one
 
@@ -109,10 +114,95 @@ service name rather than a published host port. Run one or the other — they bo
 
 ## See it
 
-Three server-rendered screens, at `/ui`:
+Nine server-rendered screens under `/ui`. Sign in at `/ui/login` and pick a client.
 
 | Screen | What it shows |
 |---|---|
+| **`/ui/demo`** | The whole loop on one account, one step at a time: detect → diagnose → link → draft → send → wait for payment → escalate → recover. Every step's status is computed from the database, never remembered, so it cannot claim something happened that did not |
+| **`/ui/home`** | Command centre. Money at risk, recovered, recovery rate, what needs a human, and what the gate refused |
+| **`/ui/worklist`** | Open receivables ranked by *recoverable money* — `P(collect) × amount × urgency` — not by age. Every row carries a plain-English reason for its position, with search and filters |
+| **`/ui/queue`** | Work grouped by what the operator must do about it: needs review, escalated, agent handling, stopped, recovered |
+| **`/ui/invoice/<id>`** | One account: the diagnosis chain, every action taken, **the actual message that went out**, and the controls to act on it |
+| **`/ui/batches`** | Every batch run, with what each recovered |
+| **`/ui/analytics`** | Cumulative recovery, refusals by rule, at-risk by root cause |
+| **`/ui/audit`** | Every action proposed and what happened to it. Refusals and sends in **one list, not two tabs** — separating them would let a reader take only the flattering half. A chain column shows each entry hashed over its predecessor |
+| **`/ui/policy`** | The escalation ladder and all seven gate checks, each with its live hit count |
+| **`/ui/recovery`** | Causal and time-window figures for one run, side by side, with the divergence explained on screen |
+
+Every label, badge, status and control is explained in plain language in
+[**`payvra-docs/ui-guide.md`**](payvra-docs/ui-guide.md).
+
+---
+
+## Commands
+
+Everything below assumes Docker. The host `.venv` equivalents are in `make help`.
+
+### Run it
+
+```bash
+docker compose up -d --build --wait     # build, migrate, serve on :8000
+docker compose ps                       # both containers healthy?
+docker compose logs -f api              # follow the server
+docker compose down                     # stop. the data stays
+```
+
+> `--wait` returns only once the API healthcheck has fetched `/ui/login` through Postgres, so a
+> clean exit means the whole path works rather than that a port is open.
+
+### First run only
+
+```bash
+cp .env.example .env
+docker compose run --rm api python -m app.seed        # 120 synthetic invoices
+```
+
+### Work the book
+
+Most of this is now done from the UI — `Run recovery` on `/ui/home`, and the controls on an
+account page. The CLI equivalents:
+
+```bash
+# One pass over the ranked worklist. Dry by default; --live sends real email.
+docker compose run --rm api python -m scripts.run_batch --limit 5
+docker compose run --rm api python -m scripts.run_batch --report <run-id>
+
+docker compose run --rm api python -m app.seed --reset   # wipe and reseed
+```
+
+### Prove it against the real services
+
+```bash
+docker compose run --rm api python -m scripts.verify_razorpay   # live test-mode API
+docker compose run --rm api python -m scripts.verify_llm        # a real model call
+docker compose run --rm api python -m scripts.inspect_webhook   # what a signed delivery carried
+docker compose run --rm api python -m scripts.create_demo_link  # a real payable link
+```
+
+### Webhooks (optional)
+
+Payment reconciliation does **not** need this — the app polls Razorpay directly. A tunnel is only
+for testing the push path:
+
+```bash
+cloudflared tunnel --url http://localhost:8000
+# register <url>/api/v1/webhooks/razorpay in the Razorpay dashboard, TEST mode
+# and set PUBLIC_BASE_URL in .env to the same URL, then: docker compose up -d api
+```
+
+### Checks
+
+```bash
+make test        # pytest      — 591 passed, 1 skipped
+make lint        # ruff check
+make typecheck   # mypy -p app — strict on agent/, guardrails/, reconciliation/
+```
+
+These run on the host `.venv`, against the same Postgres.
+
+---
+
+---|---|
 | **`/ui/worklist`** | Open receivables ranked by *recoverable money* — `P(collect) × amount × urgency` — not by age. Every row carries a plain-English reason for its position, so a ten-day-old invoice outranking a 128-day-old one is explainable rather than mysterious |
 | **`/ui/audit`** | Every action proposed and what happened to it. Refusals and sends in **one list, not two tabs** — separating them would let a reader take only the flattering half. Filter chips for gate refusals, in-run refusals, approvals and executions; a chain column showing each entry hashed over its predecessor |
 | **`/ui/recovery`** | Causal and time-window figures for one run, side by side, with the divergence explained on screen |
